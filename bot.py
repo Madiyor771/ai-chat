@@ -119,13 +119,36 @@ _weather_cache: dict = {"ts": 0.0, "text": ""}
 
 
 def get_bekabad_weather() -> str:
-    """Bekobod shahri ob-havosini oladi (wttr.in + Open-Meteo zaxira, 15 daqiqa kesh)."""
+    """Bekobod shahri ob-havosini oladi (MET Norway + wttr.in + Open-Meteo, 15 daqiqa kesh)."""
     import time
     now_ts = time.time()
     if _weather_cache["text"] and now_ts - _weather_cache["ts"] < 900:
         return _weather_cache["text"]
 
-    # 1-urinish: wttr.in
+    # 1-urinish: MET Norway (yr.no) - Render IP larida cheklovsiz
+    try:
+        req = urllib.request.Request(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=40.2206&lon=69.2697",
+            headers={"User-Agent": "ai_team_bot/1.0 (telegram:@aiworkersfreebot)"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ts0 = data["properties"]["timeseries"][0]["data"]
+        det = ts0["instant"]["details"]
+        sym = ts0.get("next_1_hours", {}).get("summary", {}).get("symbol_code", "")
+        res = (
+            f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
+            f"• Holat: 🌤 {html.escape(sym.replace('_', ' ')) or 'Ochiq'}\n"
+            f"• Hozirgi harorat: <b>{det['air_temperature']}°C</b>\n"
+            f"• Namlik: {det['relative_humidity']}%\n"
+            f"• Shamol: {round(det['wind_speed'] * 3.6, 1)} km/soat"
+        )
+        _weather_cache.update({"ts": now_ts, "text": res})
+        return res
+    except Exception:
+        pass
+
+    # 2-urinish: wttr.in
     try:
         req = urllib.request.Request("https://wttr.in/Bekabad,Uzbekistan?format=j1", headers={"User-Agent": "curl/8.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:
