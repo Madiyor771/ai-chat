@@ -2,6 +2,7 @@ import os
 import re
 import json
 import html
+import sqlite3
 import logging
 import asyncio
 import urllib.parse
@@ -35,7 +36,7 @@ if not BOT_TOKEN or not GEMINI_KEY:
     raise RuntimeError("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY muhit o'zgaruvchilari o'rnatilishi shart!")
 
 genai.configure(api_key=GEMINI_KEY)
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
 
 bot = Bot(token=BOT_TOKEN)
@@ -46,7 +47,10 @@ scheduler = AsyncIOScheduler(
 )
 
 user_mode: dict[int, str] = {}
-user_history: dict[int, list[dict[str, str]]] = {}
+
+DB_PATH = "memory.sqlite"
+with sqlite3.connect(DB_PATH) as _conn:
+    _conn.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, text TEXT)")
 
 MENU_TEXTS = {
     "👔 Menejer (Standart)",
@@ -73,15 +77,25 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 
 
 def add_history(user_id: int, role: str, text: str) -> None:
-    hist = user_history.setdefault(user_id, [])
-    hist.append({"role": role, "text": text})
-    if len(hist) > 10:
-        user_history[user_id] = hist[-10:]
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT INTO history (user_id, role, text) VALUES (?, ?, ?)", (user_id, role, text))
+        conn.execute(
+            "DELETE FROM history WHERE user_id = ? AND id NOT IN (SELECT id FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 12)",
+            (user_id, user_id),
+        )
+
+
+def clear_history(user_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM history WHERE user_id = ?", (user_id,))
 
 
 def format_history(user_id: int) -> str:
-    hist = user_history.get(user_id, [])
-    return "\n".join(f"{h['role'].capitalize()}: {h['text']}" for h in hist[-6:]) or "Tarix bo'sh."
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT role, text FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 8", (user_id,)
+        ).fetchall()
+    return "\n".join(f"{r.capitalize()}: {t}" for r, t in reversed(rows)) or "Tarix bo'sh."
 
 
 async def send_long(message: types.Message, text: str, reply_markup=None) -> None:
@@ -316,9 +330,9 @@ async def cmd_start(message: types.Message):
 
 @dp.message(Command("clear"))
 async def cmd_clear(message: types.Message):
-    user_history[message.from_user.id] = []
+    clear_history(message.from_user.id)
     user_mode[message.from_user.id] = "lead"
-    await message.answer("🧹 <b>Xotira tozalandi!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    await message.answer("🧹 <b>Xotira tozalandi, Admin!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
 
 
 @dp.message(Command("timers"))
@@ -477,13 +491,24 @@ async def handle_user_message(message: types.Message):
         return
 
     roles = {
-        "lead": "Sen do'stona Jamoa Menejerisan. Tez va tabiiy javob ber.",
-        "researcher": "Sen Tadqiqotchisan. Chuqur faktlar va tahlil ber.",
-        "executor": "Sen Ijrochisan. Aniq kodlar va amaliy yechim yoz.",
-        "critic": "Sen Sifat Nazoratchisisan. Kamchiliklarni topib, yaxshilashni ko'rsat.",
+        "lead": "Sen do'stona Jamoa Menejerisan. Foydalanuvchiga doim 'Admin' deb hurmat bilan murojaat qil. Tez va tabiiy javob ber.",
+        "researcher": "Sen Tadqiqotchisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. Chuqur faktlar va tahlil ber.",
+        "executor": "Sen Ijrochisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. Aniq kodlar va amaliy yechim yoz.",
+        "critic": "Sen Sifat Nazoratchisisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. Kamchiliklarni topib, yaxshilashni ko'rsat.",
     }
     try:
-        prompt = f"{roles.get(mode, roles['lead'])}\nTarix:\n{format_history(uid)}\nFoydalanuvchi: {text}\nO'zbek tilida javob ber."
+        web_ctx = ""
+        if mode in ("lead", "researcher") and len(text.strip()) >= 6:
+            web_res = await asyncio.to_thread(search_web, text[:120])
+            if web_res:
+                web_ctx = f"\nInternetdan topilgan yangi ma'lumotlar:\n{web_res}\n"
+        prompt = (
+            f"{roles.get(mode, roles['lead'])}\n"
+            f"Suhbat tarixi:\n{format_history(uid)}\n"
+            f"{web_ctx}"
+            f"Admin: {text}\n"
+            "O'zbek tilida javob ber (agar internet ma'lumoti bo'lsa, undan foydalanib aniq javob ber)."
+        )
         reply = await ask_gemini(prompt)
         add_history(uid, "model", reply)
         await send_long(message, reply, reply_markup=get_main_keyboard())
