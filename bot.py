@@ -1,0 +1,524 @@
+import os
+import re
+import json
+import html
+import logging
+import asyncio
+import urllib.parse
+import urllib.request
+from io import BytesIO
+from datetime import datetime, timedelta
+
+import pytz
+import docx
+import google.generativeai as genai
+from PIL import Image
+from pypdf import PdfReader
+from pptx import Presentation
+from pptx.util import Pt
+from duckduckgo_search import DDGS
+
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import BotCommand, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.cron import CronTrigger
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY")
+if not BOT_TOKEN or not GEMINI_KEY:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY muhit o'zgaruvchilari o'rnatilishi shart!")
+
+genai.configure(api_key=GEMINI_KEY)
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+scheduler = AsyncIOScheduler(
+    jobstores={"default": SQLAlchemyJobStore(url="sqlite:///jobs.sqlite")},
+    timezone=TASHKENT_TZ,
+)
+
+user_mode: dict[int, str] = {}
+user_history: dict[int, list[dict[str, str]]] = {}
+
+MENU_TEXTS = {
+    "👔 Menejer (Standart)",
+    "🚀 Katta Topshiriq (Jamoa)",
+    "🔍 Tadqiqotchi",
+    "✍️ Ijrochi",
+    "🧐 Sifat Nazoratchi",
+    "⏰ Taymerlarim",
+    "ℹ️ Ma'lumot",
+    "🧹 Xotirani tozalash",
+}
+
+
+def get_main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="👔 Menejer (Standart)"), KeyboardButton(text="🚀 Katta Topshiriq (Jamoa)")],
+            [KeyboardButton(text="🔍 Tadqiqotchi"), KeyboardButton(text="✍️ Ijrochi"), KeyboardButton(text="🧐 Sifat Nazoratchi")],
+            [KeyboardButton(text="⏰ Taymerlarim"), KeyboardButton(text="ℹ️ Ma'lumot"), KeyboardButton(text="🧹 Xotirani tozalash")],
+        ],
+        resize_keyboard=True,
+        input_field_placeholder="Savol yozing yoki 'Ertaga 9:00 da eslat' deb taymer qo'ying...",
+    )
+
+
+def add_history(user_id: int, role: str, text: str) -> None:
+    hist = user_history.setdefault(user_id, [])
+    hist.append({"role": role, "text": text})
+    if len(hist) > 10:
+        user_history[user_id] = hist[-10:]
+
+
+def format_history(user_id: int) -> str:
+    hist = user_history.get(user_id, [])
+    return "\n".join(f"{h['role'].capitalize()}: {h['text']}" for h in hist[-6:]) or "Tarix bo'sh."
+
+
+async def send_long(message: types.Message, text: str, reply_markup=None) -> None:
+    """4096 belgidan oshgan xabarlarni bo'lib yuboradi."""
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or ["..."]
+    for idx, chunk in enumerate(chunks):
+        markup = reply_markup if idx == len(chunks) - 1 else None
+        await message.answer(chunk, reply_markup=markup)
+
+
+async def ask_gemini(prompt_or_parts) -> str:
+    model = genai.GenerativeModel(MODEL_NAME)
+    res = await asyncio.to_thread(model.generate_content, prompt_or_parts)
+    return res.text.strip()
+
+
+def search_web(query: str, max_results: int = 3) -> str:
+    if len(query.strip()) < 6 or any(w in query.lower() for w in ("salom", "qalesan", "privet", "hello")):
+        return ""
+    try:
+        with DDGS(timeout=5) as ddgs:
+            results = list(ddgs.text(query, max_results=max_results))
+            return "\n\n".join(f"📌 {r.get('title')}: {r.get('body')} ({r.get('href')})" for r in results)
+    except Exception:
+        return ""
+
+
+def generate_ai_image(prompt_text: str) -> BytesIO:
+    encoded = urllib.parse.quote(prompt_text.replace("\n", " ").strip()[:200])
+    urls = [
+        f"https://image.pollinations.ai/prompt/{encoded}?model=turbo",
+        f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=1024&height=1024",
+    ]
+    last_err = None
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+                if len(data) > 1000:
+                    return BytesIO(data)
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"Rasm serverida vaqtinchalik cheklov: {last_err}")
+
+
+def create_docx_file(title: str, content: str) -> BytesIO:
+    doc = docx.Document()
+    doc.add_heading(title, 0)
+    for p in (s.strip() for s in content.split("\n\n") if s.strip()):
+        if p.startswith("# "):
+            doc.add_heading(p[2:], level=1)
+        elif p.startswith("## "):
+            doc.add_heading(p[3:], level=2)
+        elif p.startswith("### "):
+            doc.add_heading(p[4:], level=3)
+        else:
+            doc.add_paragraph(p)
+    stream = BytesIO()
+    doc.save(stream)
+    stream.seek(0)
+    return stream
+
+
+def create_pptx_presentation(title: str, content: str) -> BytesIO:
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[0])
+    slide.shapes.title.text = title
+    if len(slide.placeholders) > 1:
+        slide.placeholders[1].text = "AI Agentlar Jamoasi tomonidan tayyorlandi"
+
+    for sec in [s.strip() for s in content.split("\n\n") if s.strip()][:10]:
+        lines = sec.split("\n")
+        header = lines[0].replace("#", "").replace("*", "").strip()
+        body_lines = lines[1:] if len(lines) > 1 else [header]
+        slide = prs.slides.add_slide(prs.slide_layouts[1])
+        slide.shapes.title.text = header[:60]
+        tf = slide.placeholders[1].text_frame
+        tf.text = ""
+        for b in body_lines:
+            clean = b.lstrip("-* ").strip()
+            if clean:
+                p = tf.add_paragraph()
+                p.text = clean[:120]
+                p.font.size = Pt(16)
+
+    stream = BytesIO()
+    prs.save(stream)
+    stream.seek(0)
+    return stream
+
+
+def extract_document_text(file_bytes: bytes, ext: str) -> str:
+    try:
+        if ext == ".pdf":
+            reader = PdfReader(BytesIO(file_bytes))
+            return "\n".join(p.extract_text() or "" for p in reader.pages[:15])[:10000]
+        if ext == ".docx":
+            doc = docx.Document(BytesIO(file_bytes))
+            return "\n".join(p.text for p in doc.paragraphs if p.text)[:10000]
+        if ext == ".pptx":
+            prs = Presentation(BytesIO(file_bytes))
+            runs = [
+                p.text
+                for s in prs.slides
+                for sh in s.shapes if sh.has_text_frame
+                for p in sh.text_frame.paragraphs if p.text
+            ]
+            return "\n".join(runs)[:10000]
+        if ext == ".txt":
+            return file_bytes.decode("utf-8", errors="ignore")[:10000]
+    except Exception:
+        pass
+    return ""
+
+
+# ==================== TAYMER TIZIMI ====================
+
+async def send_scheduled_reminder(user_id: int, reminder_text: str):
+    try:
+        await bot.send_message(
+            chat_id=user_id,
+            text=f"⏰ <b>Eslatma!</b>\n\n{html.escape(reminder_text)}",
+            parse_mode="HTML",
+            reply_markup=get_main_keyboard(),
+        )
+    except Exception as e:
+        logging.error(f"Eslatma yuborishda xatolik [{user_id}]: {e}")
+
+
+async def parse_timer_intent(user_msg: str) -> dict | None:
+    now = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    prompt = (
+        f"You are a timer parser (Tashkent UTC+5, now: {now}).\n"
+        f'User message: "{user_msg}"\n'
+        "If the user wants a reminder/timer/alarm, return ONLY valid JSON:\n"
+        '- One-time: {"type":"once","run_at":"YYYY-MM-DD HH:MM:SS","message":"text in Uzbek"}\n'
+        '- Recurring: {"type":"recurring","cron":"MM HH * * *","message":"text in Uzbek"}\n'
+        '- Interval: {"type":"interval","seconds":<int>,"message":"text in Uzbek"}\n'
+        "If NOT a timer request, return: null\nJSON only."
+    )
+    try:
+        raw = await ask_gemini(prompt)
+        raw = re.sub(r"^```[a-z]*\n?|\n?```$", "", raw).strip()
+        return None if raw.lower() in ("null", "") else json.loads(raw)
+    except Exception as e:
+        logging.warning(f"Taymer parse xatoligi: {e}")
+        return None
+
+
+async def schedule_timer(user_id: int, info: dict) -> str:
+    now = datetime.now(TASHKENT_TZ)
+    msg = info.get("message", "Eslatma!")
+    job_id = f"user_{user_id}_{now.strftime('%Y%m%d%H%M%S%f')}"
+    t_type = info.get("type", "once")
+
+    if t_type == "interval":
+        sec = max(5, int(info.get("seconds", 60)))
+        run_at = now + timedelta(seconds=sec)
+        scheduler.add_job(send_scheduled_reminder, DateTrigger(run_date=run_at, timezone=TASHKENT_TZ),
+                          args=[user_id, msg], id=job_id, replace_existing=True)
+        return f"✅ <b>Taymer o'rnatildi!</b>\n⏱ {sec} soniyadan keyin eslataman:\n📝 <i>{html.escape(msg)}</i>"
+
+    if t_type == "once":
+        try:
+            run_at = TASHKENT_TZ.localize(datetime.strptime(info.get("run_at", ""), "%Y-%m-%d %H:%M:%S"))
+            if run_at <= now:
+                run_at = now + timedelta(minutes=1)
+        except Exception:
+            run_at = now + timedelta(minutes=5)
+        scheduler.add_job(send_scheduled_reminder, DateTrigger(run_date=run_at, timezone=TASHKENT_TZ),
+                          args=[user_id, msg], id=job_id, replace_existing=True)
+        return f"✅ <b>Eslatma o'rnatildi!</b>\n📅 {run_at.strftime('%d-%m-%Y %H:%M')} da:\n📝 <i>{html.escape(msg)}</i>"
+
+    if t_type == "recurring":
+        parts = info.get("cron", "0 9 * * *").split()
+        m, h, d, mo, dow = parts if len(parts) == 5 else ("0", "9", "*", "*", "*")
+        scheduler.add_job(send_scheduled_reminder,
+                          CronTrigger(minute=m, hour=h, day=d, month=mo, day_of_week=dow, timezone=TASHKENT_TZ),
+                          args=[user_id, msg], id=job_id, replace_existing=True)
+        return f"✅ <b>Takroriy eslatma o'rnatildi!</b>\n🔁 Jadval: <code>{html.escape(' '.join([m,h,d,mo,dow]))}</code>\n📝 <i>{html.escape(msg)}</i>"
+
+    return "❌ Taymer turini aniqlab bo'lmadi."
+
+
+def get_user_jobs(user_id: int) -> list:
+    prefix = f"user_{user_id}_"
+    return [j for j in scheduler.get_jobs() if j.id.startswith(prefix)]
+
+
+# ==================== AGENTLAR LOGIKASI ====================
+
+async def run_full_team_pipeline(user_query: str, status_msg: types.Message | None = None) -> str:
+    if status_msg:
+        await status_msg.edit_text("⏳ <b>1/4:</b> Menejer reja tuzmoqda...", parse_mode="HTML")
+    plan = await ask_gemini(f"Sen Team Leadsan. Topshiriq: '{user_query}'. Qisqa reja tuz.")
+
+    if status_msg:
+        await status_msg.edit_text("🔍 <b>2/4:</b> Tadqiqotchi ma'lumot yig'moqda...", parse_mode="HTML")
+    web_data = await asyncio.to_thread(search_web, user_query[:100])
+    research = await ask_gemini(f"Sen Tadqiqotchisan. Topshiriq: '{user_query}'. Reja: {plan}. Web: {web_data}. Tahlil qil.")
+
+    if status_msg:
+        await status_msg.edit_text("✍️ <b>3/4:</b> Ijrochi yechim tayyorlamoqda...", parse_mode="HTML")
+    execution = await ask_gemini(f"Sen Ijrochisan. Topshiriq: '{user_query}'. Tadqiqot: {research}. Mukammal yechim yoz.")
+
+    if status_msg:
+        await status_msg.edit_text("🧐 <b>4/4:</b> Sifat nazoratchi tekshirmoqda...", parse_mode="HTML")
+    critic = await ask_gemini(f"Sen Sifat Nazoratchisisan. Topshiriq: '{user_query}'. Natija: {execution}. Kamchilik va tavsiyalar yoz.")
+
+    return await ask_gemini(
+        f'Sen Team Leadsan. Topshiriq: "{user_query}"\nNatija: {execution}\nNazorat: {critic}\n'
+        "O'zbek tilida chiroyli yakuniy hisobot tayyorla."
+    )
+
+
+# ==================== TELEGRAM HANDLERLARI ====================
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    user_mode[message.from_user.id] = "lead"
+    await message.answer(
+        "👋 <b>Assalomu alaykum! Men jamoa Menejeriman (Team Lead).</b>\n\n"
+        "• Oddiy savollar bering — tez va lo'nda javob beraman.\n"
+        "• <i>'Quyosh rasmini chizib ber'</i> — avtomatik rasm yarataman.\n"
+        "• <i>'10 daqiqadan keyin uyg'ot'</i> — taymer o'rnataman.\n"
+        "• Katta hisobot uchun — <b>🚀 Katta Topshiriq (Jamoa)</b> tugmasini bosing.",
+        reply_markup=get_main_keyboard(),
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("clear"))
+async def cmd_clear(message: types.Message):
+    user_history[message.from_user.id] = []
+    user_mode[message.from_user.id] = "lead"
+    await message.answer("🧹 <b>Xotira tozalandi!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
+
+
+@dp.message(Command("timers"))
+async def cmd_timers(message: types.Message):
+    jobs = get_user_jobs(message.from_user.id)
+    if not jobs:
+        await message.answer(
+            "⏰ <b>Faol taymerlaringiz yo'q.</b>\nMasalan: <i>'5 daqiqadan keyin uyg'ot'</i>",
+            parse_mode="HTML",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+    lines = [f"• <code>{j.id[-8:]}</code> → ⏰ {j.next_run_time.strftime('%d-%m-%Y %H:%M')}" for j in jobs if j.next_run_time]
+    await message.answer(
+        f"⏰ <b>Faol taymerlar ({len(lines)} ta):</b>\n\n" + "\n".join(lines) + "\n\n🗑 Bekor qilish: <i>'taymerlarni bekor qil'</i>",
+        parse_mode="HTML",
+        reply_markup=get_main_keyboard(),
+    )
+
+
+@dp.message(F.text.in_(MENU_TEXTS))
+async def handle_menu_buttons(message: types.Message):
+    uid, text = message.from_user.id, message.text
+    mode_map = {
+        "👔 Menejer (Standart)": ("lead", "👔 <b>Menejer rejimi.</b> Savolingizni yozing:"),
+        "🚀 Katta Topshiriq (Jamoa)": ("team", "🚀 <b>Butun Jamoa rejimi!</b> Topshiriq yozing — 4 ta mutaxassis hisobot va Word/PPTX tayyorlaydi:"),
+        "🔍 Tadqiqotchi": ("researcher", "🔍 <b>Tadqiqotchi bilan suhbat.</b> Savolingizni yozing:"),
+        "✍️ Ijrochi": ("executor", "✍️ <b>Ijrochi bilan suhbat.</b> Kod yoki matn topshiring:"),
+        "🧐 Sifat Nazoratchi": ("critic", "🧐 <b>Sifat Nazoratchi.</b> Tekshirish uchun matn/kod yuboring:"),
+    }
+    if text in mode_map:
+        user_mode[uid], reply = mode_map[text]
+        await message.answer(reply, reply_markup=get_main_keyboard(), parse_mode="HTML")
+    elif text == "⏰ Taymerlarim":
+        await cmd_timers(message)
+    elif text == "🧹 Xotirani tozalash":
+        await cmd_clear(message)
+    elif text == "ℹ️ Ma'lumot":
+        await message.answer(
+            "💡 <b>AI Jamoa imkoniyatlari:</b>\n"
+            "• <b>Menejer / Mutaxassislar:</b> Tez javob, kod, tahlil.\n"
+            "• <b>Katta Topshiriq:</b> Hisobot + Word (.docx) + Slayd (.pptx).\n"
+            "• <b>Rasm:</b> 'chizib ber', 'rasm yarat' orqali rasm chizish.\n"
+            "• <b>Taymer:</b> '10 daqiqadan keyin uyg'ot', 'har kuni 8:00 da eslat'.\n"
+            "• <b>Hujjatlar:</b> PDF, DOCX, PPTX, TXT va Rasmlarni tahlil qilish.",
+            reply_markup=get_main_keyboard(),
+            parse_mode="HTML",
+        )
+
+
+@dp.message(F.photo)
+async def handle_photo(message: types.Message):
+    status = await message.answer("📸 <i>Rasm tahlil qilinmoqda...</i>", parse_mode="HTML")
+    try:
+        buf = BytesIO()
+        await bot.download(message.photo[-1], destination=buf)
+        img = Image.open(BytesIO(buf.getvalue()))
+        caption = message.caption or "Ushbu rasmni tahlil qil."
+        res = await ask_gemini([f"Sen AI mutaxassisisan. {caption}. O'zbek tilida javob ber.", img])
+        await status.delete()
+        await send_long(message, res, reply_markup=get_main_keyboard())
+    except Exception as e:
+        await status.edit_text(f"⚠️ Xatolik: {e}")
+
+
+@dp.message(F.document)
+async def handle_document(message: types.Message):
+    fname = message.document.file_name or "hujjat"
+    ext = os.path.splitext(fname.lower())[1]
+    if ext not in (".pdf", ".docx", ".pptx", ".txt"):
+        await message.answer("⚠️ Faqat PDF, DOCX, PPTX va TXT formatlar qo'llab-quvvatlanadi.")
+        return
+
+    status = await message.answer(f"📑 <i>'{html.escape(fname)}' o'rganilmoqda...</i>", parse_mode="HTML")
+    try:
+        buf = BytesIO()
+        await bot.download(message.document, destination=buf)
+        doc_text = extract_document_text(buf.getvalue(), ext)
+        task = message.caption or "Ushbu hujjatning asosiy mazmuni va xulosalarini tahlil qil."
+        report = await run_full_team_pipeline(f"Hujjat: {fname}\nTopshiriq: {task}\nMazmuni:\n{doc_text}", status)
+        await status.delete()
+        await send_long(message, report)
+
+        docx_file = create_docx_file(f"Hisobot: {fname}", report)
+        await message.answer_document(
+            BufferedInputFile(docx_file.getvalue(), filename=f"Tahlil_{fname}.docx"),
+            caption="📄 Tahlilning Word (DOCX) hujjati",
+            reply_markup=get_main_keyboard(),
+        )
+    except Exception as e:
+        await status.edit_text(f"⚠️ Xatolik: {e}")
+
+
+@dp.message()
+async def handle_user_message(message: types.Message):
+    text = message.text
+    if not text:
+        return
+    uid = message.from_user.id
+    lower = text.lower()
+    mode = user_mode.get(uid, "lead")
+    add_history(uid, "user", text)
+
+    if any(k in lower for k in ("taymerlarni bekor qil", "taymerlarni o'chir", "stop timer", "timerni bekor")):
+        jobs = get_user_jobs(uid)
+        for j in jobs:
+            j.remove()
+        await message.answer(
+            f"🗑 <b>{len(jobs)} ta taymer bekor qilindi.</b>" if jobs else "ℹ️ Faol taymer topilmadi.",
+            reply_markup=get_main_keyboard(),
+            parse_mode="HTML",
+        )
+        return
+
+    timer_kw = ("daqiqadan", "soatdan", "soniyadan", "eslat", "uyg'ot", "har kuni", "har soat", "taymer", "timer", "alarm", "remind")
+    if any(k in lower for k in timer_kw):
+        info = await parse_timer_intent(text)
+        if info:
+            await message.answer(await schedule_timer(uid, info), parse_mode="HTML", reply_markup=get_main_keyboard())
+            return
+
+    if any(k in lower for k in ("chizib ber", "chizgin", "rasm yarat", "rasmini yarat", "surat chiz", "draw")):
+        status = await message.answer("🎨 <i>Rasm chizilmoqda...</i>", parse_mode="HTML")
+        try:
+            eng = await ask_gemini(f"Convert to a single-line detailed English image prompt (no quotes): {text}")
+            img_io = await asyncio.to_thread(generate_ai_image, eng.replace('"', ""))
+            await status.delete()
+            raw = img_io.getvalue()
+            await message.answer_photo(BufferedInputFile(raw, filename="image.jpg"), caption=f"✨ {text}", reply_markup=get_main_keyboard())
+            await message.answer_document(BufferedInputFile(raw, filename="image_HD.jpg"), caption="📁 HD format")
+        except Exception as e:
+            await status.edit_text(f"⚠️ Rasm chizishda xatolik: {e}")
+        return
+
+    await bot.send_chat_action(message.chat.id, "typing")
+
+    if mode == "team":
+        status = await message.answer("⏳ <b>Jamoa ishga tushdi...</b>", parse_mode="HTML")
+        try:
+            report = await run_full_team_pipeline(text, status)
+            add_history(uid, "model", report)
+            await status.delete()
+            await send_long(message, report, reply_markup=get_main_keyboard())
+
+            if any(w in lower for w in ("slayd", "taqdimot", "prezentatsiya", "pptx")):
+                pptx = create_pptx_presentation("AI Taqdimot", report)
+                await message.answer_document(BufferedInputFile(pptx.getvalue(), filename="Taqdimot.pptx"), caption="📊 PowerPoint (.pptx)")
+
+            if any(w in lower for w in ("hujjat", "word", "docx", "hisobot", "maqola")) or len(report) > 1500:
+                doc = create_docx_file("Topshiriq Hisoboti", report)
+                await message.answer_document(BufferedInputFile(doc.getvalue(), filename="Hisobot.docx"), caption="📄 Word (.docx)")
+
+            user_mode[uid] = "lead"
+        except Exception as e:
+            await status.edit_text(f"⚠️ Xatolik: {e}")
+        return
+
+    roles = {
+        "lead": "Sen do'stona Jamoa Menejerisan. Tez va tabiiy javob ber.",
+        "researcher": "Sen Tadqiqotchisan. Chuqur faktlar va tahlil ber.",
+        "executor": "Sen Ijrochisan. Aniq kodlar va amaliy yechim yoz.",
+        "critic": "Sen Sifat Nazoratchisisan. Kamchiliklarni topib, yaxshilashni ko'rsat.",
+    }
+    try:
+        prompt = f"{roles.get(mode, roles['lead'])}\nTarix:\n{format_history(uid)}\nFoydalanuvchi: {text}\nO'zbek tilida javob ber."
+        reply = await ask_gemini(prompt)
+        add_history(uid, "model", reply)
+        await send_long(message, reply, reply_markup=get_main_keyboard())
+    except Exception as e:
+        await message.answer(f"⚠️ Xatolik: {e}")
+
+
+# ==================== 24/7 BULUT HEALTH-CHECK SERVER ====================
+
+async def start_health_server():
+    """Render, Koyeb, HF Spaces kabi free-tier bulutlar uchun yengil HTTP server."""
+    port = int(os.getenv("PORT", "8080"))
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        await reader.read(1024)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_client, "0.0.0.0", port)
+    logging.info(f"Health-check server 0.0.0.0:{port} da ishga tushdi")
+    return server
+
+
+async def main():
+    scheduler.start()
+    await start_health_server()
+    await bot.set_my_commands([
+        BotCommand(command="start", description="🚀 Bosh menyu"),
+        BotCommand(command="clear", description="🧹 Xotirani tozalash"),
+        BotCommand(command="timers", description="⏰ Faol taymerlar"),
+    ])
+    logging.info("AI Agentlar Jamoasi ishga tushdi!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
