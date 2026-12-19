@@ -1,4 +1,4 @@
-import os
+    import os
 import re
 import json
 import html
@@ -51,6 +51,7 @@ user_mode: dict[int, str] = {}
 DB_PATH = "memory.sqlite"
 with sqlite3.connect(DB_PATH) as _conn:
     _conn.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, text TEXT)")
+    _conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
 
 MENU_TEXTS = {
     "👔 Menejer (Standart)",
@@ -110,6 +111,53 @@ async def ask_gemini(prompt_or_parts) -> str:
     model = genai.GenerativeModel(MODEL_NAME)
     res = await asyncio.to_thread(model.generate_content, prompt_or_parts)
     return res.text.strip()
+
+
+def get_bekabad_weather() -> str:
+    """Open-Meteo orqali Toshkent viloyati, Bekobod shahrining aniq ob-havosini oladi."""
+    url = (
+        "https://api.open-meteo.com/v1/forecast?latitude=40.2206&longitude=69.2697"
+        "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code"
+        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        "&timezone=Asia%2FTashkent&forecast_days=1"
+    )
+    try:
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cur = data["current"]
+        daily = data["daily"]
+        code = cur.get("weather_code", 0)
+        desc = {
+            0: "☀️ Ochiq osmon", 1: "🌤 Asosan ochiq", 2: "⛅ Qisman bulutli", 3: "☁️ Bulutli",
+            45: "🌫 Tuman", 48: "🌫 Tuman", 51: "🌦 Yengil yomg'ir", 61: "🌧 Yomg'ir",
+            63: "🌧 O'rtacha yomg'ir", 65: "🌧 Kuchli yomg'ir", 71: "❄️ Qor", 73: "❄️ Qor", 95: "⛈ Momaqaldiroq",
+        }.get(code, "🌤 O'zgaruvchan")
+        return (
+            f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
+            f"• Holat: {desc}\n"
+            f"• Hozirgi harorat: <b>{cur['temperature_2m']}°C</b>\n"
+            f"• Bugungi min / max: <b>{daily['temperature_2m_min'][0]}°C</b> / <b>{daily['temperature_2m_max'][0]}°C</b>\n"
+            f"• Namlik: {cur['relative_humidity_2m']}%\n"
+            f"• Shamol: {cur['wind_speed_10m']} km/soat\n"
+            f"• Yog'ingarchilik ehtimoli: {daily['precipitation_probability_max'][0]}%"
+        )
+    except Exception as e:
+        return f"⚠️ Ob-havo ma'lumotini olishda xatolik: {e}"
+
+
+async def send_daily_weather():
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'admin_chat_id'").fetchone()
+    if row:
+        try:
+            await bot.send_message(
+                int(row[0]),
+                f"🌅 <b>Xayrli tong, Admin!</b>\n\n{get_bekabad_weather()}",
+                parse_mode="HTML",
+                reply_markup=get_main_keyboard(),
+            )
+        except Exception as e:
+            logging.error(f"Kunlik ob-havo yuborishda xatolik: {e}")
 
 
 def search_web(query: str, max_results: int = 3) -> str:
@@ -432,9 +480,16 @@ async def handle_user_message(message: types.Message):
     if not text:
         return
     uid = message.from_user.id
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_chat_id', ?)", (str(uid),))
     lower = text.lower()
     mode = user_mode.get(uid, "lead")
     add_history(uid, "user", text)
+
+    if any(k in lower for k in ("ob havo", "ob-havo", "obhavo", "погода", "weather")):
+        weather_text = await asyncio.to_thread(get_bekabad_weather)
+        await message.answer(f"Salom, Admin!\n\n{weather_text}", parse_mode="HTML", reply_markup=get_main_keyboard())
+        return
 
     if any(k in lower for k in ("taymerlarni bekor qil", "taymerlarni o'chir", "stop timer", "timerni bekor")):
         jobs = get_user_jobs(uid)
@@ -534,6 +589,12 @@ async def start_health_server():
 
 
 async def main():
+    scheduler.add_job(
+        send_daily_weather,
+        CronTrigger(hour=8, minute=0, timezone=TASHKENT_TZ),
+        id="daily_bekabad_weather",
+        replace_existing=True,
+    )
     scheduler.start()
     await start_health_server()
     await bot.set_my_commands([
