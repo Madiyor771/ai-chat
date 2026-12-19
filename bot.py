@@ -2,6 +2,7 @@ import os
 import re
 import json
 import html
+import sqlite3
 import logging
 import asyncio
 import urllib.parse
@@ -35,7 +36,7 @@ if not BOT_TOKEN or not GEMINI_KEY:
     raise RuntimeError("TELEGRAM_BOT_TOKEN va GEMINI_API_KEY muhit o'zgaruvchilari o'rnatilishi shart!")
 
 genai.configure(api_key=GEMINI_KEY)
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
 
 bot = Bot(token=BOT_TOKEN)
@@ -46,7 +47,12 @@ scheduler = AsyncIOScheduler(
 )
 
 user_mode: dict[int, str] = {}
-user_history: dict[int, list[dict[str, str]]] = {}
+
+DB_PATH = "memory.sqlite"
+with sqlite3.connect(DB_PATH) as _conn:
+    _conn.execute("CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, role TEXT, text TEXT)")
+    _conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+    _conn.execute("CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, task TEXT, done INTEGER DEFAULT 0)")
 
 MENU_TEXTS = {
     "👔 Menejer (Standart)",
@@ -55,6 +61,9 @@ MENU_TEXTS = {
     "✍️ Ijrochi",
     "🧐 Sifat Nazoratchi",
     "⏰ Taymerlarim",
+    "🌤 Ob-havo",
+    "💱 Valyuta",
+    "📝 Vazifalar",
     "ℹ️ Ma'lumot",
     "🧹 Xotirani tozalash",
 }
@@ -65,7 +74,8 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="👔 Menejer (Standart)"), KeyboardButton(text="🚀 Katta Topshiriq (Jamoa)")],
             [KeyboardButton(text="🔍 Tadqiqotchi"), KeyboardButton(text="✍️ Ijrochi"), KeyboardButton(text="🧐 Sifat Nazoratchi")],
-            [KeyboardButton(text="⏰ Taymerlarim"), KeyboardButton(text="ℹ️ Ma'lumot"), KeyboardButton(text="🧹 Xotirani tozalash")],
+            [KeyboardButton(text="⏰ Taymerlarim"), KeyboardButton(text="🌤 Ob-havo"), KeyboardButton(text="💱 Valyuta")],
+            [KeyboardButton(text="📝 Vazifalar"), KeyboardButton(text="ℹ️ Ma'lumot"), KeyboardButton(text="🧹 Xotirani tozalash")],
         ],
         resize_keyboard=True,
         input_field_placeholder="Savol yozing yoki 'Ertaga 9:00 da eslat' deb taymer qo'ying...",
@@ -73,15 +83,25 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 
 
 def add_history(user_id: int, role: str, text: str) -> None:
-    hist = user_history.setdefault(user_id, [])
-    hist.append({"role": role, "text": text})
-    if len(hist) > 10:
-        user_history[user_id] = hist[-10:]
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT INTO history (user_id, role, text) VALUES (?, ?, ?)", (user_id, role, text))
+        conn.execute(
+            "DELETE FROM history WHERE user_id = ? AND id NOT IN (SELECT id FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 12)",
+            (user_id, user_id),
+        )
+
+
+def clear_history(user_id: int) -> None:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM history WHERE user_id = ?", (user_id,))
 
 
 def format_history(user_id: int) -> str:
-    hist = user_history.get(user_id, [])
-    return "\n".join(f"{h['role'].capitalize()}: {h['text']}" for h in hist[-6:]) or "Tarix bo'sh."
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT role, text FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 8", (user_id,)
+        ).fetchall()
+    return "\n".join(f"{r.capitalize()}: {t}" for r, t in reversed(rows)) or "Tarix bo'sh."
 
 
 async def send_long(message: types.Message, text: str, reply_markup=None) -> None:
@@ -96,6 +116,174 @@ async def ask_gemini(prompt_or_parts) -> str:
     model = genai.GenerativeModel(MODEL_NAME)
     res = await asyncio.to_thread(model.generate_content, prompt_or_parts)
     return res.text.strip()
+
+
+_currency_cache: dict = {"ts": 0.0, "text": ""}
+
+
+def get_currency_rates() -> str:
+    """O'zbekiston Markaziy Banki (cbu.uz) dan bugungi valyuta kurslarini oladi."""
+    import time
+    now_ts = time.time()
+    if _currency_cache["text"] and now_ts - _currency_cache["ts"] < 900:
+        return _currency_cache["text"]
+    try:
+        req = urllib.request.Request("https://cbu.uz/uz/arkhiv-kursov-valyut/json/", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        wanted = {item["Ccy"]: item for item in data if item.get("Ccy") in ("USD", "EUR", "RUB")}
+        lines = ["💱 <b>Markaziy Bank valyuta kurslari:</b>\n"]
+        for ccy, flag in (("USD", "🇺🇸"), ("EUR", "🇪🇺"), ("RUB", "🇷🇺")):
+            if ccy in wanted:
+                it = wanted[ccy]
+                diff = float(it.get("Diff", 0))
+                sign = "📈 +" if diff > 0 else ("📉 " if diff < 0 else "➖ ")
+                lines.append(f"{flag} <b>1 {ccy}</b> = <b>{it['Rate']} so'm</b> ({sign}{it['Diff']})")
+        res = "\n".join(lines)
+        _currency_cache.update({"ts": now_ts, "text": res})
+        return res
+    except Exception as e:
+        return f"⚠️ Valyuta kursini olishda xatolik: {e}"
+
+
+_weather_cache: dict = {"ts": 0.0, "text": ""}
+
+
+def get_bekabad_weather() -> str:
+    """Bekobod shahri ob-havosini oladi (MET Norway + wttr.in + Open-Meteo, 15 daqiqa kesh)."""
+    import time
+    now_ts = time.time()
+    if _weather_cache["text"] and now_ts - _weather_cache["ts"] < 900:
+        return _weather_cache["text"]
+
+    # 1-urinish: MET Norway (yr.no) - Render IP larida cheklovsiz
+    try:
+        req = urllib.request.Request(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=40.2206&lon=69.2697",
+            headers={"User-Agent": "ai_team_bot/1.0 (telegram:@aiworkersfreebot)"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ts0 = data["properties"]["timeseries"][0]["data"]
+        det = ts0["instant"]["details"]
+        sym = ts0.get("next_1_hours", {}).get("summary", {}).get("symbol_code", "")
+        res = (
+            f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
+            f"• Holat: 🌤 {html.escape(sym.replace('_', ' ')) or 'Ochiq'}\n"
+            f"• Hozirgi harorat: <b>{det['air_temperature']}°C</b>\n"
+            f"• Namlik: {det['relative_humidity']}%\n"
+            f"• Shamol: {round(det['wind_speed'] * 3.6, 1)} km/soat"
+        )
+        _weather_cache.update({"ts": now_ts, "text": res})
+        return res
+    except Exception:
+        pass
+
+    # 2-urinish: wttr.in
+    try:
+        req = urllib.request.Request("https://wttr.in/Bekabad,Uzbekistan?format=j1", headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cur = data["current_condition"][0]
+        day = data["weather"][0]
+        desc = cur["weatherDesc"][0]["value"]
+        res = (
+            f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
+            f"• Holat: 🌤 {html.escape(desc)}\n"
+            f"• Hozirgi harorat: <b>{cur['temp_C']}°C</b> (his qilinishi: {cur['FeelsLikeC']}°C)\n"
+            f"• Bugungi min / max: <b>{day['mintempC']}°C</b> / <b>{day['maxtempC']}°C</b>\n"
+            f"• Namlik: {cur['humidity']}%\n"
+            f"• Shamol: {cur['windspeedKmph']} km/soat"
+        )
+        _weather_cache.update({"ts": now_ts, "text": res})
+        return res
+    except Exception:
+        pass
+
+    # 2-urinish: Open-Meteo
+    url = (
+        "https://api.open-meteo.com/v1/forecast?latitude=40.2206&longitude=69.2697"
+        "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code"
+        "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+        "&timezone=Asia%2FTashkent&forecast_days=1"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cur, daily = data["current"], data["daily"]
+        res = (
+            f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
+            f"• Hozirgi harorat: <b>{cur['temperature_2m']}°C</b>\n"
+            f"• Bugungi min / max: <b>{daily['temperature_2m_min'][0]}°C</b> / <b>{daily['temperature_2m_max'][0]}°C</b>\n"
+            f"• Namlik: {cur['relative_humidity_2m']}%\n"
+            f"• Shamol: {cur['wind_speed_10m']} km/soat\n"
+            f"• Yog'ingarchilik ehtimoli: {daily['precipitation_probability_max'][0]}%"
+        )
+        _weather_cache.update({"ts": now_ts, "text": res})
+        return res
+    except Exception as e:
+        return f"⚠️ Ob-havo ma'lumotini olishda xatolik: {e}"
+
+
+async def send_daily_weather():
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'admin_chat_id'").fetchone()
+    if row:
+        try:
+            await bot.send_message(
+                int(row[0]),
+                f"🌅 <b>Xayrli tong, Admin!</b>\n\n{get_bekabad_weather()}",
+                parse_mode="HTML",
+                reply_markup=get_main_keyboard(),
+            )
+        except Exception as e:
+            logging.error(f"Kunlik ob-havo yuborishda xatolik: {e}")
+
+
+async def send_daily_digest():
+    """Har kuni 09:00 da ishonchli manbadan (BBC Uzbek / Wikipedia) qiziqishlarga mos 1 ta mavzu yuboradi."""
+    import xml.etree.ElementTree as ET
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'admin_chat_id'").fetchone()
+        pref_row = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()
+    if not row:
+        return
+    uid = int(row[0])
+    interests = pref_row[0] if pref_row else "Texnologiya, Sun'iy intellekt, Ilm-fan, Biznes"
+
+    news_items = []
+    try:
+        req = urllib.request.Request("https://feeds.bbci.co.uk/uzbek/rss.xml", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            root = ET.fromstring(resp.read())
+        for item in root.findall("./channel/item")[:8]:
+            title = item.findtext("title", "")
+            link = item.findtext("link", "")
+            desc = item.findtext("description", "")
+            if title:
+                news_items.append(f"- {title}: {desc} ({link})")
+    except Exception:
+        pass
+
+    sources_ctx = "\n".join(news_items) if news_items else "BBC Uzbek RSS vaqtincha ochilmadi, umumiy ilmiy/texnologik fakt tanla."
+    prompt = (
+        f"Adminning qiziqishlari: {interests}.\n"
+        f"Quyidagi ishonchli manba (BBC Uzbek) yangiliklaridan Adminning qiziqishlariga eng mos 1 tasini tanla "
+        f"(yoki shunga mos ishonchli ilmiy-texnologik fakt ber):\n{sources_ctx}\n\n"
+        "O'zbek tilida qisqa, qiziqarli xulosa yoz (manba havolasini ham qo'sh). "
+        "Oxirida: 'Shu mavzu bo'yicha savolingiz bo'lsa, bemalol so'rang, Admin!' deb yoz."
+    )
+    try:
+        digest = await ask_gemini(prompt)
+        add_history(uid, "model", digest)
+        await send_long(
+            await bot.send_message(uid, "📰 <b>Kunning qiziqarli mavzusi (Admin uchun):</b>", parse_mode="HTML"),
+            digest,
+            reply_markup=get_main_keyboard(),
+        )
+    except Exception as e:
+        logging.error(f"Kunlik mavzu yuborishda xatolik: {e}")
 
 
 def search_web(query: str, max_results: int = 3) -> str:
@@ -314,11 +502,53 @@ async def cmd_start(message: types.Message):
     )
 
 
+@dp.message(Command("vazifalar"))
+async def cmd_todos(message: types.Message):
+    uid = message.from_user.id
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute("SELECT id, task, done FROM todos WHERE user_id = ? ORDER BY id DESC LIMIT 15", (uid,)).fetchall()
+    if not rows:
+        await message.answer("📝 <b>Vazifalar ro'yxati bo'sh, Admin.</b>\nQo'shish: <code>vazifa: Kitob o'qish</code>", parse_mode="HTML")
+        return
+    lines = [f"{'✅' if d else '⬜'} <code>{tid}</code>. {html.escape(t)}" for tid, t, d in rows]
+    await message.answer("📝 <b>Vazifalaringiz:</b>\n\n" + "\n".join(lines) + "\n\nBelgilash: <code>/bajarildi ID</code>", parse_mode="HTML")
+
+
+@dp.message(Command("bajarildi"))
+async def cmd_todo_done(message: types.Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer("ℹ️ Namuna: <code>/bajarildi 1</code>", parse_mode="HTML")
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("UPDATE todos SET done = 1 WHERE id = ? AND user_id = ?", (int(parts[1].strip()), message.from_user.id))
+    await message.answer("✅ <b>Vazifa bajarildi deb belgilandi, Admin!</b>", parse_mode="HTML")
+
+
+@dp.message(Command("qiziqishlar"))
+async def cmd_interests(message: types.Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()
+        cur = row[0] if row else "Texnologiya, Sun'iy intellekt, Ilm-fan, Biznes"
+        await message.answer(
+            f"🎯 <b>Hozirgi qiziqishlaringiz:</b> {html.escape(cur)}\n\n"
+            "O'zgartirish uchun shunday yozing:\n<code>/qiziqishlar AI, kiberxavfsizlik, startaplar</code>",
+            parse_mode="HTML",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('interests', ?)", (parts[1].strip(),))
+    await message.answer(f"✅ <b>Qiziqishlar saqlandi, Admin:</b> {html.escape(parts[1].strip())}", parse_mode="HTML")
+
+
 @dp.message(Command("clear"))
 async def cmd_clear(message: types.Message):
-    user_history[message.from_user.id] = []
+    clear_history(message.from_user.id)
     user_mode[message.from_user.id] = "lead"
-    await message.answer("🧹 <b>Xotira tozalandi!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
+    await message.answer("🧹 <b>Xotira tozalandi, Admin!</b>", reply_markup=get_main_keyboard(), parse_mode="HTML")
 
 
 @dp.message(Command("timers"))
@@ -354,6 +584,14 @@ async def handle_menu_buttons(message: types.Message):
         await message.answer(reply, reply_markup=get_main_keyboard(), parse_mode="HTML")
     elif text == "⏰ Taymerlarim":
         await cmd_timers(message)
+    elif text == "🌤 Ob-havo":
+        weather_text = await asyncio.to_thread(get_bekabad_weather)
+        await message.answer(f"Salom, Admin!\n\n{weather_text}", parse_mode="HTML", reply_markup=get_main_keyboard())
+    elif text == "💱 Valyuta":
+        rates_text = await asyncio.to_thread(get_currency_rates)
+        await message.answer(f"Salom, Admin!\n\n{rates_text}", parse_mode="HTML", reply_markup=get_main_keyboard())
+    elif text == "📝 Vazifalar":
+        await cmd_todos(message)
     elif text == "🧹 Xotirani tozalash":
         await cmd_clear(message)
     elif text == "ℹ️ Ma'lumot":
@@ -367,6 +605,25 @@ async def handle_menu_buttons(message: types.Message):
             reply_markup=get_main_keyboard(),
             parse_mode="HTML",
         )
+
+
+@dp.message(F.voice | F.audio)
+async def handle_voice(message: types.Message):
+    status = await message.answer("🎙 <i>Ovozli xabar tinglanmoqda...</i>", parse_mode="HTML")
+    try:
+        file_obj = message.voice or message.audio
+        buf = BytesIO()
+        await bot.download(file_obj, destination=buf)
+        mime = "audio/ogg" if message.voice else (message.audio.mime_type or "audio/mpeg")
+        res = await ask_gemini([
+            "Sen AI yordamchisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. "
+            "Ushbu ovozli xabarni tinglab, unga o'zbek tilida aniq va foydali javob ber.",
+            {"mime_type": mime, "data": buf.getvalue()},
+        ])
+        await status.delete()
+        await send_long(message, res, reply_markup=get_main_keyboard())
+    except Exception as e:
+        await status.edit_text(f"⚠️ Ovozli xabarda xatolik: {e}")
 
 
 @dp.message(F.photo)
@@ -418,9 +675,29 @@ async def handle_user_message(message: types.Message):
     if not text:
         return
     uid = message.from_user.id
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_chat_id', ?)", (str(uid),))
     lower = text.lower()
     mode = user_mode.get(uid, "lead")
     add_history(uid, "user", text)
+
+    if any(k in lower for k in ("ob havo", "ob-havo", "obhavo", "погода", "weather")):
+        weather_text = await asyncio.to_thread(get_bekabad_weather)
+        await message.answer(f"Salom, Admin!\n\n{weather_text}", parse_mode="HTML", reply_markup=get_main_keyboard())
+        return
+
+    if any(k in lower for k in ("kurs", "valyuta", "dollar", "evro", "rubl")):
+        rates_text = await asyncio.to_thread(get_currency_rates)
+        await message.answer(f"Salom, Admin!\n\n{rates_text}", parse_mode="HTML", reply_markup=get_main_keyboard())
+        return
+
+    if lower.startswith("vazifa:"):
+        task_text = text.split(":", 1)[1].strip()
+        if task_text:
+            with sqlite3.connect(DB_PATH) as conn:
+                conn.execute("INSERT INTO todos (user_id, task) VALUES (?, ?)", (uid, task_text))
+            await message.answer(f"✅ <b>Vazifa qo'shildi, Admin:</b> {html.escape(task_text)}\nKo'rish: /vazifalar", parse_mode="HTML")
+            return
 
     if any(k in lower for k in ("taymerlarni bekor qil", "taymerlarni o'chir", "stop timer", "timerni bekor")):
         jobs = get_user_jobs(uid)
@@ -477,13 +754,24 @@ async def handle_user_message(message: types.Message):
         return
 
     roles = {
-        "lead": "Sen do'stona Jamoa Menejerisan. Tez va tabiiy javob ber.",
-        "researcher": "Sen Tadqiqotchisan. Chuqur faktlar va tahlil ber.",
-        "executor": "Sen Ijrochisan. Aniq kodlar va amaliy yechim yoz.",
-        "critic": "Sen Sifat Nazoratchisisan. Kamchiliklarni topib, yaxshilashni ko'rsat.",
+        "lead": "Sen do'stona Jamoa Menejerisan. Foydalanuvchiga doim 'Admin' deb hurmat bilan murojaat qil. Tez va tabiiy javob ber.",
+        "researcher": "Sen Tadqiqotchisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. Chuqur faktlar va tahlil ber.",
+        "executor": "Sen Ijrochisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. Aniq kodlar va amaliy yechim yoz.",
+        "critic": "Sen Sifat Nazoratchisisan. Foydalanuvchiga doim 'Admin' deb murojaat qil. Kamchiliklarni topib, yaxshilashni ko'rsat.",
     }
     try:
-        prompt = f"{roles.get(mode, roles['lead'])}\nTarix:\n{format_history(uid)}\nFoydalanuvchi: {text}\nO'zbek tilida javob ber."
+        web_ctx = ""
+        if mode in ("lead", "researcher") and len(text.strip()) >= 6:
+            web_res = await asyncio.to_thread(search_web, text[:120])
+            if web_res:
+                web_ctx = f"\nInternetdan topilgan yangi ma'lumotlar:\n{web_res}\n"
+        prompt = (
+            f"{roles.get(mode, roles['lead'])}\n"
+            f"Suhbat tarixi:\n{format_history(uid)}\n"
+            f"{web_ctx}"
+            f"Admin: {text}\n"
+            "O'zbek tilida javob ber (agar internet ma'lumoti bo'lsa, undan foydalanib aniq javob ber)."
+        )
         reply = await ask_gemini(prompt)
         add_history(uid, "model", reply)
         await send_long(message, reply, reply_markup=get_main_keyboard())
@@ -509,6 +797,18 @@ async def start_health_server():
 
 
 async def main():
+    scheduler.add_job(
+        send_daily_weather,
+        CronTrigger(hour=8, minute=0, timezone=TASHKENT_TZ),
+        id="daily_bekabad_weather",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        send_daily_digest,
+        CronTrigger(hour=9, minute=0, timezone=TASHKENT_TZ),
+        id="daily_news_digest",
+        replace_existing=True,
+    )
     scheduler.start()
     await start_health_server()
     await bot.set_my_commands([
