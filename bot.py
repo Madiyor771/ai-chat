@@ -1,4 +1,4 @@
-    import os
+import os
 import re
 import json
 import html
@@ -60,6 +60,7 @@ MENU_TEXTS = {
     "✍️ Ijrochi",
     "🧐 Sifat Nazoratchi",
     "⏰ Taymerlarim",
+    "🌤 Ob-havo",
     "ℹ️ Ma'lumot",
     "🧹 Xotirani tozalash",
 }
@@ -70,7 +71,8 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text="👔 Menejer (Standart)"), KeyboardButton(text="🚀 Katta Topshiriq (Jamoa)")],
             [KeyboardButton(text="🔍 Tadqiqotchi"), KeyboardButton(text="✍️ Ijrochi"), KeyboardButton(text="🧐 Sifat Nazoratchi")],
-            [KeyboardButton(text="⏰ Taymerlarim"), KeyboardButton(text="ℹ️ Ma'lumot"), KeyboardButton(text="🧹 Xotirani tozalash")],
+            [KeyboardButton(text="⏰ Taymerlarim"), KeyboardButton(text="🌤 Ob-havo"), KeyboardButton(text="ℹ️ Ma'lumot")],
+            [KeyboardButton(text="🧹 Xotirani tozalash")],
         ],
         resize_keyboard=True,
         input_field_placeholder="Savol yozing yoki 'Ertaga 9:00 da eslat' deb taymer qo'ying...",
@@ -416,6 +418,9 @@ async def handle_menu_buttons(message: types.Message):
         await message.answer(reply, reply_markup=get_main_keyboard(), parse_mode="HTML")
     elif text == "⏰ Taymerlarim":
         await cmd_timers(message)
+    elif text == "🌤 Ob-havo":
+        weather_text = await asyncio.to_thread(get_bekabad_weather)
+        await message.answer(f"Salom, Admin!\n\n{weather_text}", parse_mode="HTML", reply_markup=get_main_keyboard())
     elif text == "🧹 Xotirani tozalash":
         await cmd_clear(message)
     elif text == "ℹ️ Ma'lumot":
