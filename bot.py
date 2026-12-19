@@ -115,8 +115,38 @@ async def ask_gemini(prompt_or_parts) -> str:
     return res.text.strip()
 
 
+_weather_cache: dict = {"ts": 0.0, "text": ""}
+
+
 def get_bekabad_weather() -> str:
-    """Open-Meteo orqali Toshkent viloyati, Bekobod shahrining aniq ob-havosini oladi."""
+    """Bekobod shahri ob-havosini oladi (wttr.in + Open-Meteo zaxira, 15 daqiqa kesh)."""
+    import time
+    now_ts = time.time()
+    if _weather_cache["text"] and now_ts - _weather_cache["ts"] < 900:
+        return _weather_cache["text"]
+
+    # 1-urinish: wttr.in
+    try:
+        req = urllib.request.Request("https://wttr.in/Bekabad,Uzbekistan?format=j1", headers={"User-Agent": "curl/8.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cur = data["current_condition"][0]
+        day = data["weather"][0]
+        desc = cur["weatherDesc"][0]["value"]
+        res = (
+            f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
+            f"• Holat: 🌤 {html.escape(desc)}\n"
+            f"• Hozirgi harorat: <b>{cur['temp_C']}°C</b> (his qilinishi: {cur['FeelsLikeC']}°C)\n"
+            f"• Bugungi min / max: <b>{day['mintempC']}°C</b> / <b>{day['maxtempC']}°C</b>\n"
+            f"• Namlik: {cur['humidity']}%\n"
+            f"• Shamol: {cur['windspeedKmph']} km/soat"
+        )
+        _weather_cache.update({"ts": now_ts, "text": res})
+        return res
+    except Exception:
+        pass
+
+    # 2-urinish: Open-Meteo
     url = (
         "https://api.open-meteo.com/v1/forecast?latitude=40.2206&longitude=69.2697"
         "&current=temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code"
@@ -124,25 +154,20 @@ def get_bekabad_weather() -> str:
         "&timezone=Asia%2FTashkent&forecast_days=1"
     )
     try:
-        with urllib.request.urlopen(url, timeout=10) as resp:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        cur = data["current"]
-        daily = data["daily"]
-        code = cur.get("weather_code", 0)
-        desc = {
-            0: "☀️ Ochiq osmon", 1: "🌤 Asosan ochiq", 2: "⛅ Qisman bulutli", 3: "☁️ Bulutli",
-            45: "🌫 Tuman", 48: "🌫 Tuman", 51: "🌦 Yengil yomg'ir", 61: "🌧 Yomg'ir",
-            63: "🌧 O'rtacha yomg'ir", 65: "🌧 Kuchli yomg'ir", 71: "❄️ Qor", 73: "❄️ Qor", 95: "⛈ Momaqaldiroq",
-        }.get(code, "🌤 O'zgaruvchan")
-        return (
+        cur, daily = data["current"], data["daily"]
+        res = (
             f"🌍 <b>Toshkent viloyati, Bekobod shahri ob-havosi:</b>\n\n"
-            f"• Holat: {desc}\n"
             f"• Hozirgi harorat: <b>{cur['temperature_2m']}°C</b>\n"
             f"• Bugungi min / max: <b>{daily['temperature_2m_min'][0]}°C</b> / <b>{daily['temperature_2m_max'][0]}°C</b>\n"
             f"• Namlik: {cur['relative_humidity_2m']}%\n"
             f"• Shamol: {cur['wind_speed_10m']} km/soat\n"
             f"• Yog'ingarchilik ehtimoli: {daily['precipitation_probability_max'][0]}%"
         )
+        _weather_cache.update({"ts": now_ts, "text": res})
+        return res
     except Exception as e:
         return f"⚠️ Ob-havo ma'lumotini olishda xatolik: {e}"
 
@@ -160,6 +185,51 @@ async def send_daily_weather():
             )
         except Exception as e:
             logging.error(f"Kunlik ob-havo yuborishda xatolik: {e}")
+
+
+async def send_daily_digest():
+    """Har kuni 09:00 da ishonchli manbadan (BBC Uzbek / Wikipedia) qiziqishlarga mos 1 ta mavzu yuboradi."""
+    import xml.etree.ElementTree as ET
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = 'admin_chat_id'").fetchone()
+        pref_row = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()
+    if not row:
+        return
+    uid = int(row[0])
+    interests = pref_row[0] if pref_row else "Texnologiya, Sun'iy intellekt, Ilm-fan, Biznes"
+
+    news_items = []
+    try:
+        req = urllib.request.Request("https://feeds.bbci.co.uk/uzbek/rss.xml", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            root = ET.fromstring(resp.read())
+        for item in root.findall("./channel/item")[:8]:
+            title = item.findtext("title", "")
+            link = item.findtext("link", "")
+            desc = item.findtext("description", "")
+            if title:
+                news_items.append(f"- {title}: {desc} ({link})")
+    except Exception:
+        pass
+
+    sources_ctx = "\n".join(news_items) if news_items else "BBC Uzbek RSS vaqtincha ochilmadi, umumiy ilmiy/texnologik fakt tanla."
+    prompt = (
+        f"Adminning qiziqishlari: {interests}.\n"
+        f"Quyidagi ishonchli manba (BBC Uzbek) yangiliklaridan Adminning qiziqishlariga eng mos 1 tasini tanla "
+        f"(yoki shunga mos ishonchli ilmiy-texnologik fakt ber):\n{sources_ctx}\n\n"
+        "O'zbek tilida qisqa, qiziqarli xulosa yoz (manba havolasini ham qo'sh). "
+        "Oxirida: 'Shu mavzu bo'yicha savolingiz bo'lsa, bemalol so'rang, Admin!' deb yoz."
+    )
+    try:
+        digest = await ask_gemini(prompt)
+        add_history(uid, "model", digest)
+        await send_long(
+            await bot.send_message(uid, "📰 <b>Kunning qiziqarli mavzusi (Admin uchun):</b>", parse_mode="HTML"),
+            digest,
+            reply_markup=get_main_keyboard(),
+        )
+    except Exception as e:
+        logging.error(f"Kunlik mavzu yuborishda xatolik: {e}")
 
 
 def search_web(query: str, max_results: int = 3) -> str:
@@ -376,6 +446,25 @@ async def cmd_start(message: types.Message):
         reply_markup=get_main_keyboard(),
         parse_mode="HTML",
     )
+
+
+@dp.message(Command("qiziqishlar"))
+async def cmd_interests(message: types.Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'interests'").fetchone()
+        cur = row[0] if row else "Texnologiya, Sun'iy intellekt, Ilm-fan, Biznes"
+        await message.answer(
+            f"🎯 <b>Hozirgi qiziqishlaringiz:</b> {html.escape(cur)}\n\n"
+            "O'zgartirish uchun shunday yozing:\n<code>/qiziqishlar AI, kiberxavfsizlik, startaplar</code>",
+            parse_mode="HTML",
+            reply_markup=get_main_keyboard(),
+        )
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('interests', ?)", (parts[1].strip(),))
+    await message.answer(f"✅ <b>Qiziqishlar saqlandi, Admin:</b> {html.escape(parts[1].strip())}", parse_mode="HTML")
 
 
 @dp.message(Command("clear"))
@@ -598,6 +687,12 @@ async def main():
         send_daily_weather,
         CronTrigger(hour=8, minute=0, timezone=TASHKENT_TZ),
         id="daily_bekabad_weather",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        send_daily_digest,
+        CronTrigger(hour=9, minute=0, timezone=TASHKENT_TZ),
+        id="daily_news_digest",
         replace_existing=True,
     )
     scheduler.start()
