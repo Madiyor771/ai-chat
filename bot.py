@@ -488,15 +488,36 @@ async def run_full_team_pipeline(user_query: str, status_msg: types.Message | No
 
 # ==================== TELEGRAM HANDLERLARI ====================
 
+HELP_TEXT = (
+    "🤖 <b>AI Jamoa Bot — Barcha imkoniyatlar va buyruqlar:</b>\n\n"
+    "👔 <b>Rejimlar (tugmalar orqali):</b>\n"
+    "• <b>Menejer (Standart)</b> — tez javob, internet qidiruv, doimiy xotira.\n"
+    "• <b>Katta Topshiriq (Jamoa)</b> — 4 ta AI mutaxassis hisobot + Word (.docx) / Slayd (.pptx) tayyorlaydi.\n"
+    "• <b>Tadqiqotchi / Ijrochi / Sifat Nazoratchi</b> — alohida mutaxassislar.\n\n"
+    "⚡ <b>Aqlli funksiyalar:</b>\n"
+    "• <b>🌤 Ob-havo</b> — Bekobod shahri ob-havosi (har kuni 08:00 da avtomatik ham keladi).\n"
+    "• <b>💱 Valyuta</b> — Markaziy Bank (USD, EUR, RUB) kurslari.\n"
+    "• <b>📝 Vazifalar</b> — <code>vazifa: ...</code> deb qo'shing, <code>/vazifalar</code> va <code>/bajarildi ID</code>.\n"
+    "• <b>⏰ Taymerlarim</b> — <i>'10 daqiqadan keyin uyg'ot'</i>, <i>'har kuni 9:00 da eslat'</i>, <i>'taymerlarni bekor qil'</i>.\n"
+    "• <b>🎨 Rasm chizish</b> — <i>'quyosh rasmini chizib ber'</i>.\n"
+    "• <b>🎙 Ovozli xabar</b> — ovozli xabar yuborsangiz tinglab javob beradi.\n"
+    "• <b>📑 Hujjat va Rasm tahlili</b> — PDF, DOCX, PPTX, TXT va rasm yuboring.\n"
+    "• <b>📰 Kunlik mavzu</b> — har kuni 09:00 da qiziqishlaringizga mos yangilik.\n\n"
+    "📌 <b>Buyruqlar:</b>\n"
+    "/start — Bosh menyu\n"
+    "/vazifalar — Vazifalar ro'yxati\n"
+    "/bajarildi — Vazifani bajarilgan deb belgilash\n"
+    "/timers — Faol taymerlar\n"
+    "/qiziqishlar — Kunlik mavzu qiziqishlarini sozlash\n"
+    "/clear — Suhbat xotirasini tozalash"
+)
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_mode[message.from_user.id] = "lead"
     await message.answer(
-        "👋 <b>Assalomu alaykum! Men jamoa Menejeriman (Team Lead).</b>\n\n"
-        "• Oddiy savollar bering — tez va lo'nda javob beraman.\n"
-        "• <i>'Quyosh rasmini chizib ber'</i> — avtomatik rasm yarataman.\n"
-        "• <i>'10 daqiqadan keyin uyg'ot'</i> — taymer o'rnataman.\n"
-        "• Katta hisobot uchun — <b>🚀 Katta Topshiriq (Jamoa)</b> tugmasini bosing.",
+        f"👋 <b>Assalomu alaykum, Admin!</b>\n\n{HELP_TEXT}",
         reply_markup=get_main_keyboard(),
         parse_mode="HTML",
     )
@@ -595,16 +616,7 @@ async def handle_menu_buttons(message: types.Message):
     elif text == "🧹 Xotirani tozalash":
         await cmd_clear(message)
     elif text == "ℹ️ Ma'lumot":
-        await message.answer(
-            "💡 <b>AI Jamoa imkoniyatlari:</b>\n"
-            "• <b>Menejer / Mutaxassislar:</b> Tez javob, kod, tahlil.\n"
-            "• <b>Katta Topshiriq:</b> Hisobot + Word (.docx) + Slayd (.pptx).\n"
-            "• <b>Rasm:</b> 'chizib ber', 'rasm yarat' orqali rasm chizish.\n"
-            "• <b>Taymer:</b> '10 daqiqadan keyin uyg'ot', 'har kuni 8:00 da eslat'.\n"
-            "• <b>Hujjatlar:</b> PDF, DOCX, PPTX, TXT va Rasmlarni tahlil qilish.",
-            reply_markup=get_main_keyboard(),
-            parse_mode="HTML",
-        )
+        await message.answer(HELP_TEXT, reply_markup=get_main_keyboard(), parse_mode="HTML")
 
 
 @dp.message(F.voice | F.audio)
@@ -813,8 +825,11 @@ async def main():
     await start_health_server()
     await bot.set_my_commands([
         BotCommand(command="start", description="🚀 Bosh menyu"),
-        BotCommand(command="clear", description="🧹 Xotirani tozalash"),
+        BotCommand(command="vazifalar", description="📝 Vazifalar ro'yxati"),
+        BotCommand(command="bajarildi", description="✅ Vazifani bajarilgan deb belgilash"),
         BotCommand(command="timers", description="⏰ Faol taymerlar"),
+        BotCommand(command="qiziqishlar", description="🎯 Kunlik mavzu qiziqishlari"),
+        BotCommand(command="clear", description="🧹 Xotirani tozalash"),
     ])
     logging.info("AI Agentlar Jamoasi ishga tushdi!")
     await dp.start_polling(bot)
